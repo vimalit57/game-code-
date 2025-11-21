@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Mini PUBG (2D top-down demo)</title>
+<style>
+  html,body { height:100%; margin:0; background:#111; color:#eee; font-family: Arial, Helvetica, sans-serif; }
+  #game { display:block; margin:0 auto; background:#1b1b1b; border:6px solid #222; box-shadow: 0 10px 30px rgba(0,0,0,.6); }
+  #ui { text-align:center; margin-top:8px; }
+  .info { display:inline-block; margin:0 12px; font-weight:700; }
+  #msg { margin-top:8px; color:#ffce54; font-weight:700; }
+  .small { font-size:13px; color:#bbb; font-weight:400; }
+  button { background:#2a2a2a; color:#fff; border:1px solid #333; padding:6px 10px; cursor:pointer; border-radius:6px; }
+</style>
+</head>
+<body>
+
+<canvas id="game" width="900" height="600"></canvas>
+<div id="ui">
+  <span class="info">HP: <span id="hp">100</span></span>
+  <span class="info">Bullets: <span id="ammo">∞</span></span>
+  <span class="info">Enemies: <span id="enemies">0</span></span>
+  <span class="info">Safe radius: <span id="safe">0</span></span>
+  <button id="restart">Restart</button>
+  <div id="msg" class="small"></div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const w = canvas.width, h = canvas.height;
+
+  // UI elements
+  const hpEl = document.getElementById('hp');
+  const enemiesEl = document.getElementById('enemies');
+  const safeEl = document.getElementById('safe');
+  const msgEl = document.getElementById('msg');
+  document.getElementById('restart').onclick = init;
+
+  // game state
+  let player, bullets, enemies, safeZone, lastTime, mouse, running, spawnTimer;
+
+  function rand(min, max){ return Math.random()*(max-min)+min; }
+  function dist(a,b){ return Math.hypot(a.x-b.x, a.y-b.y); }
+
+  function init(){
+    player = { x:w/2, y:h/2, angle:0, speed:160, hp:100, radius:10, fireCooldown:0 };
+    bullets = [];
+    enemies = [];
+    mouse = { x:w/2, y:h/2, down:false };
+    safeZone = { x:w/2 + rand(-80,80), y:h/2 + rand(-80,80), radius: Math.min(w,h)/2 - 40, shrinkTimer:8, shrinking:false, minRadius:60 };
+    spawnTimer = 0;
+    lastTime = performance.now();
+    running = true;
+    msgEl.textContent = '';
+    for(let i=0;i<3;i++) spawnEnemy();
+    requestAnimationFrame(loop);
+  }
+
+  // Input
+  const keys = {};
+  window.addEventListener('keydown', e=>keys[e.key.toLowerCase()]=true);
+  window.addEventListener('keyup', e=>keys[e.key.toLowerCase()]=false);
+  canvas.addEventListener('mousemove', e=>{
+    const rect = canvas.getBoundingClientRect();
+    mouse.x = e.clientX - rect.left;
+    mouse.y = e.clientY - rect.top;
+    player.angle = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+  });
+  canvas.addEventListener('mousedown', e=>mouse.down=true);
+  window.addEventListener('mouseup', e=>mouse.down=false);
+
+  function spawnEnemy(){
+    // spawn at random edge
+    const pad = 20;
+    let side = Math.floor(rand(0,4));
+    let ex=0, ey=0;
+    if(side===0){ ex = rand(-pad, w+pad); ey = -pad; }
+    if(side===1){ ex = rand(-pad, w+pad); ey = h+pad; }
+    if(side===2){ ex = -pad; ey = rand(-pad, h+pad); }
+    if(side===3){ ex = w+pad; ey = rand(-pad, h+pad); }
+    enemies.push({
+      x: ex, y: ey, radius: 10,
+      speed: rand(30,70),
+      hp: 30,
+      attackCooldown: 0
+    });
+  }
+
+  function shoot(){
+    if(player.fireCooldown > 0) return;
+    player.fireCooldown = 0.18; // seconds between shots
+    const speed = 520;
+    bullets.push({
+      x: player.x + Math.cos(player.angle)*(player.radius+6),
+      y: player.y + Math.sin(player.angle)*(player.radius+6),
+      vx: Math.cos(player.angle)*speed,
+      vy: Math.sin(player.angle)*speed,
+      life: 1.8
+    });
+  }
+
+  function update(dt){
+    if(!running) return;
+
+    // movement
+    let dx=0, dy=0;
+    if(keys['w']||keys['arrowup']) dy -= 1;
+    if(keys['s']||keys['arrowdown']) dy += 1;
+    if(keys['a']||keys['arrowleft']) dx -= 1;
+    if(keys['d']||keys['arrowright']) dx += 1;
+    if(dx!==0 || dy!==0){
+      const len = Math.hypot(dx,dy);
+      dx /= len; dy /= len;
+      player.x += dx * player.speed * dt;
+      player.y += dy * player.speed * dt;
+    }
+    // clamp to canvas
+    player.x = Math.max(8, Math.min(w-8, player.x));
+    player.y = Math.max(8, Math.min(h-8, player.y));
+
+    // shooting
+    player.fireCooldown = Math.max(0, player.fireCooldown - dt);
+    if(mouse.down) shoot();
+
+    // update bullets
+    for(let i=bullets.length-1;i>=0;i--){
+      const b=bullets[i];
+      b.x += b.vx*dt; b.y += b.vy*dt; b.life -= dt;
+      if(b.life<=0 || b.x<-50 || b.x>w+50 || b.y<-50 || b.y>h+50) bullets.splice(i,1);
+    }
+
+    // enemies AI: move toward player, collide with bullets
+    for(let i=enemies.length-1;i>=0;i--){
+      const e = enemies[i];
+      // move toward player (slower inside safe zone)
+      const angle = Math.atan2(player.y - e.y, player.x - e.x);
+      const speed = e.speed * ( dist(e, safeZone) < safeZone.radius ? 1 : 1.1 );
+      e.x += Math.cos(angle) * speed * dt;
+      e.y += Math.sin(angle) * speed * dt;
+
+      // simple collision with bullets
+      for(let j=bullets.length-1;j>=0;j--){
+        const b = bullets[j];
+        if(Math.hypot(b.x - e.x, b.y - e.y) < e.radius + 4){
+          e.hp -= 25;
+          bullets.splice(j,1);
+        }
+      }
+
+      // enemy attacks if close to player
+      if(Math.hypot(e.x-player.x, e.y-player.y) < e.radius + player.radius + 6){
+        if(e.attackCooldown <= 0){
+          player.hp -= 10;
+          e.attackCooldown = 0.9;
+        }
+      }
+      e.attackCooldown = Math.max(0, e.attackCooldown - dt);
+
+      if(e.hp <= 0){ enemies.splice(i,1); }
+    }
+
+    // spawn enemies gradually
+    spawnTimer += dt;
+    if(spawnTimer > 2.2 && enemies.length < 8){
+      spawnEnemy();
+      spawnTimer = 0;
+    }
+
+    // safe zone shrinking
+    safeZone.shrinkTimer -= dt;
+    if(safeZone.shrinkTimer <= 0 && !safeZone.shrinking){
+      safeZone.shrinking = true;
+      safeZone.targetRadius = Math.max(safeZone.minRadius, safeZone.radius * 0.6);
+      safeZone.shrinkSpeed = (safeZone.radius - safeZone.targetRadius) / 8; // shrink over 8s
+    }
+    if(safeZone.shrinking){
+      safeZone.radius -= safeZone.shrinkSpeed * dt;
+      if(safeZone.radius <= safeZone.targetRadius + 0.5){
+        safeZone.shrinking = false;
+        safeZone.shrinkTimer = 12; // wait before next shrink
+        // move safe center slightly
+        safeZone.x += rand(-40,40); safeZone.y += rand(-40,40);
+      }
+    }
+
+    // damage outside safe zone
+    const dToCenter = Math.hypot(player.x - safeZone.x, player.y - safeZone.y);
+    if(dToCenter > safeZone.radius){
+      player.hp -= 14 * dt; // bleed damage per second
+    }
+
+    // update UI
+    hpEl.textContent = Math.max(0, Math.floor(player.hp));
+    enemiesEl.textContent = enemies.length;
+    safeEl.textContent = Math.max(0, Math.floor(safeZone.radius));
+
+    // win / lose
+    if(player.hp <= 0){
+      running = false;
+      msgEl.textContent = 'You died — Game Over. Click Restart to try again.';
+    } else if(enemies.length === 0 && safeZone.radius <= safeZone.minRadius + 1){
+      running = false;
+      msgEl.textContent = 'You survived and are the last one standing — Victory!';
+    }
+  }
+
+  function draw(){
+    // background
+    ctx.fillStyle = '#121212';
+    ctx.fillRect(0,0,w,h);
+
+    // draw safe zone (dark outside)
+    ctx.save();
+    // dim outside area
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.beginPath();
+    ctx.rect(0,0,w,h);
+    ctx.arc(safeZone.x, safeZone.y, safeZone.radius, 0, Math.PI*2, true);
+    ctx.fill('evenodd');
+    ctx.restore();
+
+    // safe zone border
+    ctx.beginPath();
+    ctx.strokeStyle = '#66ff66';
+    ctx.lineWidth = 2;
+    ctx.arc(safeZone.x, safeZone.y, safeZone.radius, 0, Math.PI*2);
+    ctx.stroke();
+
+    // draw player (triangle pointing to mouse)
+    ctx.save();
+    ctx.translate(player.x, player.y);
+    ctx.rotate(player.angle);
+    // body
+    ctx.beginPath();
+    ctx.fillStyle = '#56a0ff';
+    ctx.moveTo(14,0);
+    ctx.lineTo(-10,8);
+    ctx.lineTo(-10,-8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // player HP bar
+    ctx.fillStyle = '#333';
+    ctx.fillRect(player.x - 22, player.y + 18, 44, 6);
+    ctx.fillStyle = '#ff6666';
+    ctx.fillRect(player.x - 22, player.y + 18, 44 * (Math.max(0, player.hp)/100), 6);
+
+    // draw enemies
+    for(const e of enemies){
+      ctx.beginPath();
+      ctx.fillStyle = '#ff8a65';
+      ctx.arc(e.x, e.y, e.radius, 0, Math.PI*2);
+      ctx.fill();
+      // enemy hp
+      ctx.fillStyle = '#333';
+      ctx.fillRect(e.x - 14, e.y - 18, 28, 4);
+      ctx.fillStyle = '#88ff88';
+      ctx.fillRect(e.x - 14, e.y - 18, 28 * (Math.max(0,e.hp)/30), 4);
+    }
+
+    // draw bullets
+    for(const b of bullets){
+      ctx.beginPath();
+      ctx.fillStyle = '#fffdc4';
+      ctx.arc(b.x, b.y, 3, 0, Math.PI*2);
+      ctx.fill();
+    }
+
+    // HUD crosshair
+    ctx.beginPath();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1;
+    ctx.moveTo(mouse.x - 8, mouse.y);
+    ctx.lineTo(mouse.x + 8, mouse.y);
+    ctx.moveTo(mouse.x, mouse.y - 8);
+    ctx.lineTo(mouse.x, mouse.y + 8);
+    ctx.stroke();
+
+    // mini text
+    ctx.fillStyle = '#ddd';
+    ctx.font = '12px Arial';
+    ctx.fillText('Top-down mini-battle-royale demo', 10, 18);
+  }
+
+  function loop(now){
+    const dt = Math.min(0.05, (now - lastTime)/1000);
+    lastTime = now;
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // start
+  init();
+})();
+</script>
+</body>
+</html>
